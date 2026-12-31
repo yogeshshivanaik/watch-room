@@ -1,0 +1,177 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Watch Room</title>
+<style>
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{font-family:system-ui,sans-serif;background:#18202e;color:#eef1f6;min-height:100dvh}
+#lobby{max-width:420px;margin:auto;padding:24px;display:grid;gap:12px}
+input,select,button{font:inherit;padding:12px;border-radius:10px;border:1px solid #3a465c;background:#222c3d;color:inherit;width:100%}
+button{background:#ffc857;color:#18202e;border:0;font-weight:600;cursor:pointer;width:auto}
+#rooms button{width:100%;text-align:left;margin-bottom:8px;background:#2c384d;color:inherit}
+#room{height:100dvh;display:flex;flex-direction:column;padding:8px;gap:8px}
+#stage{flex:1;min-height:0;display:flex;gap:8px}
+#screen{flex:3;min-width:0;min-height:0;background:#000;border-radius:12px;position:relative}
+#screen video{width:100%;height:100%;object-fit:contain}
+#faces{flex:1;min-width:0;min-height:0;display:grid;gap:8px;grid-auto-rows:1fr}
+.face{position:relative;background:#222c3d;border-radius:12px;overflow:hidden;min-height:0}
+.face video{position:absolute;width:100%;height:100%;object-fit:cover}
+.face span{position:absolute;left:8px;bottom:8px;background:#000a;padding:2px 8px;border-radius:6px}
+#stage:not(.sharing) #faces{grid-template-columns:repeat(2,1fr)}
+#bar{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+@media(orientation:portrait){
+ #stage{flex-direction:column}
+ #stage.sharing #faces{flex:1;grid-auto-flow:column;grid-auto-columns:1fr}
+ #stage:not(.sharing) #faces{grid-template-columns:1fr}
+}
+</style></head><body>
+<div id="lobby">
+ <h1>Watch Room</h1>
+ <input id="name" placeholder="Your name" maxlength="20">
+ <input id="rname" placeholder="New room name" maxlength="30">
+ <select id="kind"><option value="public">Public room</option><option value="private">Private room (password)</option></select>
+ <input id="pin" placeholder="4-digit password" inputmode="numeric" maxlength="4" hidden>
+ <button id="create">Create room</button>
+ <p id="msg" role="alert"></p>
+ <h2>Open rooms</h2><div id="rooms">Connecting…</div>
+</div>
+<div id="room" hidden>
+ <strong id="title"></strong>
+ <div id="stage"><div id="screen" hidden><video id="big" autoplay playsinline></video></div><div id="faces"></div></div>
+ <div id="bar"><button id="mic">Mute mic</button><button id="cam">Camera off</button>
+ <button id="share">Share screen</button><button id="sound">Turn on sound</button><button id="leave">Leave</button></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const ice = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }; // add a TURN server here if calls do not connect
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+const peers = new Map();
+let local, screenStream, me, sharer = null, busy = false;
+const send = m => ws.send(JSON.stringify(m));
+const say = t => { $('msg').textContent = t; if (!$('room').hidden) alert(t); };
+
+async function media() {
+  if (local) return true;
+  try { local = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: { facingMode: 'user' } }); return true; }
+  catch { say('Allow camera and microphone. The site must be opened with https or localhost.'); return false; }
+}
+function face(id, name, stream, muted) {
+  const d = document.createElement('div'); d.className = 'face'; d.id = 'f' + id;
+  const v = document.createElement('video'); v.autoplay = v.playsInline = true; v.muted = muted; v.srcObject = stream;
+  const s = document.createElement('span'); s.textContent = name;
+  d.append(v, s); $('faces').append(d); v.play().catch(() => {});
+}
+// 4 fixed channels: mic, camera, screen video, screen audio
+const outgoing = () => [local.getAudioTracks()[0], local.getVideoTracks()[0],
+  screenStream?.getVideoTracks()[0] || null, screenStream?.getAudioTracks()[0] || null];
+
+function peer(id, name) {
+  if (peers.has(id)) return peers.get(id);
+  const pc = new RTCPeerConnection(ice);
+  const p = { pc, q: Promise.resolve(), cam: new MediaStream(), screen: new MediaStream() };
+  peers.set(id, p);
+  pc.onicecandidate = e => e.candidate && send({ type: 'signal', to: id, data: { candidate: e.candidate } });
+  pc.ontrack = e => {
+    const i = pc.getTransceivers().indexOf(e.transceiver);
+    (i < 2 ? p.cam : p.screen).addTrack(e.track); show();
+  };
+  face(id, name, p.cam, false);
+  return p;
+}
+async function call(id, name) {
+  const { pc } = peer(id, name), t = outgoing();
+  ['audio', 'video', 'video', 'audio'].forEach((kind, i) => pc.addTransceiver(t[i] || kind, { direction: 'sendrecv' }));
+  await pc.setLocalDescription();
+  send({ type: 'signal', to: id, data: { sdp: pc.localDescription } });
+}
+async function signal(p, id, data) {
+  const pc = p.pc;
+  if (data.candidate) return pc.addIceCandidate(data.candidate);
+  await pc.setRemoteDescription(data.sdp);
+  if (data.sdp.type !== 'offer') return;
+  const t = outgoing();
+  await Promise.all(pc.getTransceivers().map((tr, i) => { tr.direction = 'sendrecv'; return tr.sender.replaceTrack(t[i]); }));
+  await pc.setLocalDescription();
+  send({ type: 'signal', to: id, data: { sdp: pc.localDescription } });
+}
+function show() {
+  const src = sharer === me ? screenStream : peers.get(sharer)?.screen;
+  $('screen').hidden = !src; $('stage').classList.toggle('sharing', !!src);
+  const big = $('big');
+  big.muted = sharer === me; // no echo of your own share
+  if (big.srcObject !== (src || null)) big.srcObject = src || null;
+  if (src) big.play().catch(() => {});
+  $('share').textContent = sharer === me ? 'Stop sharing' : 'Share screen';
+}
+function setScreen() {
+  const t = outgoing();
+  peers.forEach(p => p.pc.getTransceivers().forEach((tr, i) => i > 1 && tr.sender.replaceTrack(t[i])));
+}
+function stopShare() {
+  if (!screenStream) return;
+  screenStream.getTracks().forEach(t => t.stop()); screenStream = null; setScreen();
+  send({ type: 'share', on: false }); if (sharer === me) sharer = null; show();
+}
+function reset() {
+  stopShare(); peers.forEach(p => p.pc.close()); peers.clear(); $('faces').textContent = '';
+  local?.getTracks().forEach(t => t.stop()); local = null; me = sharer = null; busy = false; show();
+  $('room').hidden = true; $('lobby').hidden = false; $('mic').textContent = 'Mute mic'; $('cam').textContent = 'Camera off';
+}
+
+ws.onmessage = e => {
+  const m = JSON.parse(e.data);
+  if (m.type === 'rooms') {
+    $('rooms').textContent = m.rooms.length ? '' : 'No rooms yet. Create one.';
+    m.rooms.forEach(r => {
+      const b = document.createElement('button');
+      b.textContent = `${r.locked ? '🔒' : '🌐'} ${r.name} (${r.count}/4)`;
+      b.onclick = async () => {
+        const pin = r.locked ? prompt('4-digit password') : '';
+        if (pin === null || busy) return;
+        busy = true;
+        if (await media()) send({ type: 'join', id: r.id, pin, name: $('name').value }); else busy = false;
+      };
+      $('rooms').append(b);
+    });
+  }
+  if (m.type === 'joined') {
+    me = m.id; sharer = m.sharer; $('lobby').hidden = true; $('room').hidden = false; $('msg').textContent = '';
+    $('title').textContent = m.room;
+    face(me, ($('name').value || 'Guest') + ' (you)', local, true);
+    m.peers.forEach(p => call(p.id, p.name)); show();
+  }
+  if (m.type === 'signal' && me) {
+    const p = peer(m.from, m.name);
+    p.q = p.q.then(() => signal(p, m.from, m.data)).catch(console.error);
+  }
+  if (m.type === 'left') { peers.get(m.id)?.pc.close(); peers.delete(m.id); $('f' + m.id)?.remove(); show(); }
+  if (m.type === 'share') { sharer = m.sharer; show(); }
+  if (m.type === 'error') {
+    busy = false;
+    if (me && screenStream) stopShare();
+    say(m.text);
+  }
+};
+ws.onclose = () => { reset(); say('Disconnected. Reload the page.'); };
+
+$('kind').onchange = () => $('pin').hidden = $('kind').value !== 'private';
+$('create').onclick = async () => {
+  const priv = $('kind').value === 'private';
+  if (priv && !/^\d{4}$/.test($('pin').value)) return say('Enter a 4-digit password.');
+  if (busy) return;
+  busy = true;
+  if (await media()) send({ type: 'create', room: $('rname').value, private: priv, pin: $('pin').value, name: $('name').value });
+  else busy = false;
+};
+$('share').onclick = async () => {
+  if (screenStream) return stopShare();
+  if (!navigator.mediaDevices.getDisplayMedia) return say('This phone browser cannot share its screen. Share from a laptop or PC.');
+  if (sharer) return say('Someone else is already sharing.');
+  try { screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }); } catch { return; }
+  screenStream.getVideoTracks()[0].onended = stopShare;
+  setScreen(); send({ type: 'share', on: true });
+  if (!screenStream.getAudioTracks().length) say('No screen sound. In Chrome, pick a tab and tick "Also share tab audio".');
+};
+$('mic').onclick = () => { const t = local.getAudioTracks()[0]; t.enabled = !t.enabled; $('mic').textContent = t.enabled ? 'Mute mic' : 'Unmute mic'; };
+$('cam').onclick = () => { const t = local.getVideoTracks()[0]; t.enabled = !t.enabled; $('cam').textContent = t.enabled ? 'Camera off' : 'Camera on'; };
+$('sound').onclick = () => document.querySelectorAll('video').forEach(v => v.play().catch(() => {}));
+$('leave').onclick = () => { send({ type: 'leave' }); reset(); };
+</script></body></html>
